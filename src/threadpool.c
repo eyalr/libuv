@@ -42,6 +42,58 @@ static struct uv__queue wq;
 static struct uv__queue run_slow_work_message;
 static struct uv__queue slow_io_pending_wq;
 
+#if defined(__linux__) && defined(__x86_64__)
+/* The mutex protects the transitions. Only the poll reads outside it. */
+static _Atomic int polling;  /* 0: none, 1: waiting, 2: notified. */
+static int busy;  /* -1 disables polling on a single CPU. */
+static uint64_t last_signal;
+static unsigned int other_running;
+static unsigned int fs_remaining;
+
+static void worker_wait(void) {
+  unsigned int i;
+  int notified;
+
+  if (busy > 0 && atomic_load_explicit(&polling, memory_order_relaxed) == 0) {
+    atomic_store_explicit(&polling, 1, memory_order_relaxed);
+    uv_mutex_unlock(&mutex);
+    for (i = 0; i < 512; i++) {
+      if (atomic_load_explicit(&polling, memory_order_relaxed) != 1)
+        break;
+      __asm__ __volatile__("pause" ::: "memory");
+    }
+    uv_mutex_lock(&mutex);
+    notified = atomic_load_explicit(&polling, memory_order_relaxed) == 2;
+    atomic_store_explicit(&polling, 0, memory_order_relaxed);
+    if (notified)
+      return;
+    busy = 0;
+    last_signal = 0;
+  }
+  uv_cond_wait(&cond, &mutex);
+}
+
+static void worker_signal(void) {
+  uint64_t now;
+
+  if (atomic_load_explicit(&polling, memory_order_relaxed) == 1) {
+    atomic_store_explicit(&polling, 2, memory_order_relaxed);
+    return;
+  }
+  /* Enable one bounded poll after a pair of closely spaced signals. */
+  if (!busy && other_running == 0 && fs_remaining == 0) {
+    now = uv_hrtime();
+    busy = now - last_signal < 32000;
+    last_signal = now;
+  }
+  uv_cond_signal(&cond);
+}
+#else
+# define worker_wait() uv_cond_wait(&cond, &mutex)
+# define worker_signal() uv_cond_signal(&cond)
+#endif
+
+
 static unsigned int slow_work_thread_threshold(void) {
   return (nthreads + 1) / 2;
 }
@@ -58,6 +110,9 @@ static void worker(void* arg) {
   struct uv__work* w;
   struct uv__queue* q;
   int is_slow_work;
+#if defined(__linux__) && defined(__x86_64__)
+  int is_other;
+#endif
 
   uv_thread_setname("libuv-worker");
   uv_sem_post((uv_sem_t*) arg);
@@ -74,13 +129,13 @@ static void worker(void* arg) {
             uv__queue_next(&run_slow_work_message) == &wq &&
             slow_io_work_running >= slow_work_thread_threshold())) {
       idle_threads += 1;
-      uv_cond_wait(&cond, &mutex);
+      worker_wait();
       idle_threads -= 1;
     }
 
     q = uv__queue_head(&wq);
     if (q == &exit_message) {
-      uv_cond_signal(&cond);
+      worker_signal();
       uv_mutex_unlock(&mutex);
       break;
     }
@@ -113,13 +168,29 @@ static void worker(void* arg) {
       if (!uv__queue_empty(&slow_io_pending_wq)) {
         uv__queue_insert_tail(&wq, &run_slow_work_message);
         if (idle_threads > 0)
-          uv_cond_signal(&cond);
+          worker_signal();
       }
     }
 
+    w = uv__queue_data(q, struct uv__work, wq);
+#if defined(__linux__) && defined(__x86_64__)
+    /* Workers only wait with an empty queue or throttled slow work.
+     * Count on dispatch so queued cancellations need no accounting. */
+    is_other = w->work != uv__fs_work;
+    if (is_other) {
+      other_running++;
+      /* Require a sustained run of filesystem jobs before rearming.
+       * Short gaps between CPU jobs should keep the usual sleep path. */
+      fs_remaining = 64;
+      if (busy > 0)
+        busy = 0;
+      last_signal = 0;
+    } else if (fs_remaining > 0) {
+      fs_remaining--;
+    }
+#endif
     uv_mutex_unlock(&mutex);
 
-    w = uv__queue_data(q, struct uv__work, wq);
     w->work(w);
 
     uv_mutex_lock(&w->loop->wq_mutex);
@@ -132,6 +203,10 @@ static void worker(void* arg) {
     /* Lock `mutex` since that is expected at the start of the next
      * iteration. */
     uv_mutex_lock(&mutex);
+#if defined(__linux__) && defined(__x86_64__)
+    if (is_other)
+      other_running--;
+#endif
     if (is_slow_work) {
       /* `slow_io_work_running` is protected by `mutex`. */
       slow_io_work_running--;
@@ -156,7 +231,7 @@ static void post(struct uv__queue* q, enum uv__work_kind kind) {
 
   uv__queue_insert_tail(&wq, q);
   if (idle_threads > 0)
-    uv_cond_signal(&cond);
+    worker_signal();
   uv_mutex_unlock(&mutex);
 }
 
@@ -231,6 +306,13 @@ static void init_threads(void) {
   if (uv_mutex_init(&mutex))
     abort();
 
+#if defined(__linux__) && defined(__x86_64__)
+  atomic_store_explicit(&polling, 0, memory_order_relaxed);
+  other_running = 0;
+  fs_remaining = 64;
+  busy = uv_available_parallelism() > 1 ? 0 : -1;
+  last_signal = 0;
+#endif
   uv__queue_init(&wq);
   uv__queue_init(&slow_io_pending_wq);
   uv__queue_init(&run_slow_work_message);
