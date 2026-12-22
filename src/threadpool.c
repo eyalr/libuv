@@ -197,7 +197,10 @@ static void worker(void* arg) {
     w->work = NULL;  /* Signal uv_cancel() that the work req is done
                         executing. */
     uv__queue_insert_tail(&w->loop->wq, &w->wq);
-    uv_async_send(&w->loop->wq_async);
+    /* Only the first completion needs to wake the loop. The same mutex
+     * protects removing the whole batch in uv__work_done(). */
+    if (uv__queue_head(&w->loop->wq) == &w->wq)
+      uv_async_send(&w->loop->wq_async);
     uv_mutex_unlock(&w->loop->wq_mutex);
 
     /* Lock `mutex` since that is expected at the start of the next
