@@ -145,6 +145,11 @@ int uv_loop_fork(uv_loop_t* loop) {
   if (err)
     return err;
 
+  /* uv__async_fork clears pending flags, but a completed batch can
+   * survive the fork. Restore its wakeup on the new async descriptor. */
+  if (!uv__queue_empty(&loop->wq))
+    uv_async_send(&loop->wq_async);
+
   err = uv__signal_loop_fork(loop);
   if (err)
     return err;
