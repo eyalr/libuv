@@ -510,6 +510,8 @@ UV_UNUSED(static int uv__stat(const char* path, struct stat* s)) {
   return rc;
 }
 
+void uv__fs_work(struct uv__work* w);
+
 #if defined(__linux__)
 void uv__fs_post(uv_loop_t* loop, uv_fs_t* req);
 ssize_t
